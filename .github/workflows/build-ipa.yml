@@ -1,0 +1,126 @@
+name: Build IPA
+
+# 用 GitHub 的 macOS runner 当云 Mac：编译 → 打成未签名 IPA → 挂到 release（免登录下载）。
+# 触发：push 到 main（含本文件改动）或手动 Run workflow。
+#
+# 产物：
+#   https://github.com/<owner>/<repo>/releases/download/unsigned-latest/LiveActivityProbe-unsigned.ipa
+# 日志：
+#   ci-logs 分支的 ci/build-log.md（只保留错误行 + 尾部输出，便于排查）
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'ci/**'
+      - '**/*.md'
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Build unsigned IPA
+    # 实测 macos-latest(arm64) 在免费池里抢不到机器（15 分钟后失败），
+    # 而 macos-15-intel 能正常分配，所以固定用 Intel 机器。
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain and schemes
+        run: |
+          xcodebuild -version
+          echo "--- schemes ---"
+          xcodebuild -list -project LiveActivityProbe.xcodeproj
+
+      - name: Archive (signing disabled)
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project LiveActivityProbe.xcodeproj \
+            -scheme LiveActivityProbe \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/LiveActivityProbe.xcarchive" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/LiveActivityProbe.xcarchive/Products/Applications/LiveActivityProbe.app"
+          if [ ! -d "$APP" ]; then
+            echo "::error::找不到 LiveActivityProbe.app"
+            find "$RUNNER_TEMP/LiveActivityProbe.xcarchive/Products" -maxdepth 3
+            exit 1
+          fi
+
+          echo "--- 产物自检 ---"
+          ls -la "$APP"
+          if [ ! -d "$APP/PlugIns/LiveActivityProbeWidgetExtension.appex" ]; then
+            echo "::error::appex 没有被嵌入 app/PlugIns"
+            find "$APP" -maxdepth 2
+            exit 1
+          fi
+          /usr/libexec/PlistBuddy -c "Print :NSSupportsLiveActivities" "$APP/Info.plist"
+
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          cd "$RUNNER_TEMP"
+          zip -qry LiveActivityProbe-unsigned.ipa Payload
+          ls -lh LiveActivityProbe-unsigned.ipa
+
+      - name: Publish IPA to release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG=unsigned-latest
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" \
+              --title "Unsigned IPA (latest)" \
+              --notes "自动构建的未签名 IPA。"
+          gh release upload "$TAG" "$RUNNER_TEMP/LiveActivityProbe-unsigned.ipa" --clobber
+          gh release view "$TAG" --json assets --jq '.assets[].name'
+
+      - name: Publish build log
+        if: always()
+        run: |
+          set -uo pipefail
+          SUMMARY="$RUNNER_TEMP/summary.txt"
+          LOG="$RUNNER_TEMP/build.log"
+          {
+            echo "# Build IPA — run #${{ github.run_number }}"
+            echo ""
+            echo "job status: ${{ job.status }}"
+            echo ""
+            echo "## 错误行"
+            echo '```'
+            if [ -f "$LOG" ]; then
+              grep -nE "error:|fatal error|The following build commands failed|BUILD FAILED" "$LOG" | head -120 || echo "(无 error 关键字)"
+            else
+              echo "(build.log 不存在：可能在更早的步骤就失败了)"
+            fi
+            echo '```'
+            echo ""
+            echo "## 日志尾部"
+            echo '```'
+            if [ -f "$LOG" ]; then tail -80 "$LOG"; else echo "(无)"; fi
+            echo '```'
+          } > "$SUMMARY"
+          wc -c "$SUMMARY"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c ci-logs
+          mkdir -p ci
+          cp "$SUMMARY" ci/build-log.md
+          git add -f ci/build-log.md
+          git commit -m "ci: build log for run ${{ github.run_number }}" || true
+          git push -f origin ci-logs
