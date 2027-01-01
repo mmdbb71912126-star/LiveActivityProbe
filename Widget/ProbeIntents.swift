@@ -51,7 +51,9 @@ struct OpenAppIntent: AppIntent {
     func perform() async throws -> some IntentResult {
         SharedStore.shared.commit(event: .intentOpenApp, detail: "widget 点“打开App”")
         await LiveActivityRefresher.refreshAll()
-        return .result(opensIntent: OpenURLIntent(ProbeDeepLink.url(source: "intent")))
+        // 注意：OpenURLIntent 在扩展里要 iOS 18+，本工程最低 17.0，所以不用它，
+        // 靠上面的 openAppWhenRun 直接把 App 拉到前台。
+        return .result()
     }
 }
 
